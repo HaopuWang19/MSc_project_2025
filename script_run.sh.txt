@@ -1,0 +1,154 @@
+#!/bin/bash
+# Usage: ./suricata_replay.sh <pcap> [--cpus N] [--memory SIZE] [--detect on|off]
+# Notes:
+# - Only generates raw outputs (eve.json, stats.log) and per-second metrics.csv.
+# - No Python, no GT processing. You compute Precision/Recall later in your notebook.
+
+set -o pipefail
+
+if [ -z "$1" ]; then
+  echo "Usage: $0 <pcap> [--cpus N] [--memory SIZE] [--detect on|off]"
+  exit 1
+fi
+
+PCAP_FILE=$1; shift
+if [ ! -f "$PCAP_FILE" ]; then
+  echo "Error: file $PCAP_FILE not found."; exit 1
+fi
+
+CPUS_OPT=""
+CPUSET_OPT=""
+MEMORY_OPT=""
+MEMORY_SWAP_OPT=""
+DETECT_MODE="off"   # off|on
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --cpus)   CPUS_OPT="--cpus=$2"; shift 2 ;;
+    --memory) MEMORY_OPT="--memory=$2"; MEMORY_SWAP_OPT="--memory-swap=$2"; shift 2 ;;
+    --cpuset) CPUSET_OPT="--cpuset-cpus=$2"; shift 2 ;;
+    --detect) DETECT_MODE="$2"; shift 2 ;;
+    *) echo "Unknown option: $1"; exit 1 ;;
+  esac
+done
+
+TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+OUTPUT_DIR="./logs_${TIMESTAMP}"
+mkdir -p "$OUTPUT_DIR"
+
+IMAGE="jasonish/suricata:latest"
+CNAME="suricata_bench_${TIMESTAMP}"
+
+# Compute PCAP size (bytes)
+PCAP_BYTES=$(stat -c%s "$PCAP_FILE" 2>/dev/null || wc -c < "$PCAP_FILE")
+
+# Prepare metrics CSV (1 Hz sampling of docker stats)
+METRICS_CSV="$OUTPUT_DIR/metrics.csv"
+echo "timestamp,relative_s,cpu_pct,mem_bytes" > "$METRICS_CSV"
+
+# Unit converter
+to_bytes() {
+  local num="$1"; local unit="$2"
+  case "$unit" in
+    B|b)   awk -v n="$num" 'BEGIN{printf "%.0f", n}' ;;
+    kB|KB) awk -v n="$num" 'BEGIN{printf "%.0f", n*1000}' ;;
+    KiB)   awk -v n="$num" 'BEGIN{printf "%.0f", n*1024}' ;;
+    MB)    awk -v n="$num" 'BEGIN{printf "%.0f", n*1000000}' ;;
+    MiB)   awk -v n="$num" 'BEGIN{printf "%.0f", n*1048576}' ;;
+    GB)    awk -v n="$num" 'BEGIN{printf "%.0f", n*1000000000}' ;;
+    GiB)   awk -v n="$num" 'BEGIN{printf "%.0f", n*1073741824}' ;;
+    *)     echo "0" ;;
+  esac
+}
+
+# Build Suricata args by mode
+SURICATA_ARGS=( -r "$PCAP_FILE" -l "/data/$OUTPUT_DIR" -k none )
+DOCKER_RULES_VOL=""
+
+if [ "$DETECT_MODE" = "on" ]; then
+  # Use rules; rely on suricata.yaml defaults for eve/stats
+  SURICATA_ARGS+=( -S /var/lib/suricata/rules/suricata.rules )
+  DOCKER_RULES_VOL="-v suri_rules:/var/lib/suricata"
+else
+  # No rules; stats/eve per suricata.yaml defaults
+  SURICATA_ARGS+=( -S /dev/null )
+fi
+
+# Record start time
+START_NS=$(date +%s%N)
+START_S=$((START_NS/1000000000))
+
+# Start container in background
+docker run --rm --name "$CNAME" $CPUS_OPT $CPUSET_OPT $MEMORY_OPT $MEMORY_SWAP_OPT \
+  $DOCKER_RULES_VOL \
+  -v "$(pwd)":/data -w /data \
+  "$IMAGE" "${SURICATA_ARGS[@]}" &
+RUN_PID=$!
+
+# Wait for container to show up (<=2s)
+for i in {1..20}; do
+  docker ps --format '{{.Names}}' | grep -q "^${CNAME}$" && break
+  sleep 0.1
+done
+
+MAX_MEM_BYTES=0
+
+# Sample docker stats every 1s (CPU%, Memory bytes)
+while docker ps --format '{{.Names}}' | grep -q "^${CNAME}$"; do
+  NOW_S=$(date +%s)
+  REL_S=$((NOW_S - START_S))
+
+  STATS_LINE=$(docker stats --no-stream --format "{{.CPUPerc}},{{.MemUsage}}" "$CNAME" 2>/dev/null)
+  CPU_PCT=$(echo "$STATS_LINE" | cut -d',' -f1 | tr -d ' %')
+  MEM_USED=$(echo "$STATS_LINE" | cut -d',' -f2 | awk -F' / ' '{print $1}')
+  MEM_NUM=$(echo "$MEM_USED" | sed -E 's/^([0-9.]+).*/\1/')
+  MEM_UNIT=$(echo "$MEM_USED" | sed -E 's/^[0-9.]+([A-Za-z]+).*/\1/')
+
+  CUR_MEM_BYTES=0
+  if [ -n "$MEM_NUM" ] && [ -n "$MEM_UNIT" ]; then
+    CUR_MEM_BYTES=$(to_bytes "$MEM_NUM" "$MEM_UNIT")
+    gt_mem=$(awk -v a="$CUR_MEM_BYTES" -v b="$MAX_MEM_BYTES" 'BEGIN{print (a>b)?"1":"0"}')
+    [ "$gt_mem" -eq 1 ] && MAX_MEM_BYTES="$CUR_MEM_BYTES"
+  fi
+
+  ISO_TS=$(date -Iseconds)
+  echo "$ISO_TS,$REL_S,$CPU_PCT,$CUR_MEM_BYTES" >> "$METRICS_CSV"
+  sleep 1
+done
+
+# Wait for container exit
+wait $RUN_PID 2>/dev/null
+
+# Compute duration and simple throughput
+END_NS=$(date +%s%N)
+END_S=$((END_NS/1000000000))
+DURATION_S=$(awk -v start="$START_NS" -v end="$END_NS" 'BEGIN{printf "%.3f", (end-start)/1000000000}')
+THROUGHPUT_Mbps=$(awk -v bytes="$PCAP_BYTES" -v dur="$DURATION_S" 'BEGIN{ if (dur>0) printf "%.3f", (bytes*8)/(dur*1000000); else print "0.000" }')
+
+# Write summaries
+SUMMARY_TXT="$OUTPUT_DIR/summary.txt"
+SUMMARY_CSV="$OUTPUT_DIR/summary.csv"
+
+{
+  echo "==== Suricata Replay Summary ===="
+  echo "PCAP file         : $PCAP_FILE"
+  echo "PCAP size (bytes) : $PCAP_BYTES"
+  echo "Start time        : $(date -d "@$START_S" '+%F %T')"
+  echo "End time          : $(date -d "@$END_S" '+%F %T')"
+  echo "Duration (s)      : $DURATION_S"
+  echo "Throughput (Mb/s) : $THROUGHPUT_Mbps"
+  echo "Mem peak (bytes)  : $MAX_MEM_BYTES"
+  echo "CPUs option       : ${CPUS_OPT:---}"
+  echo "Memory option     : ${MEMORY_OPT:---}"
+  echo "Detect mode       : $DETECT_MODE"
+  echo "Logs directory    : $OUTPUT_DIR"
+} | tee "$SUMMARY_TXT"
+
+# Append one-line CSV (header once)
+if [ ! -f "$SUMMARY_CSV" ]; then
+  echo "run_id,pcap_file,pcap_bytes,start_epoch,end_epoch,duration_s,throughput_mbps,mem_peak_bytes,cpus_opt,memory_opt,detect_mode" > "$SUMMARY_CSV"
+fi
+echo "$TIMESTAMP,$PCAP_FILE,$PCAP_BYTES,$START_S,$END_S,$DURATION_S,$THROUGHPUT_Mbps,$MAX_MEM_BYTES,${CPUS_OPT#--cpus=},${MEMORY_OPT#--memory=},$DETECT_MODE" >> "$SUMMARY_CSV"
+
+echo
+echo "Done. Outputs: $OUTPUT_DIR (eve.json, stats.log, metrics.csv, summary.*)"
